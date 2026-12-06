@@ -1218,8 +1218,31 @@
         <div id="exam-db-hint" style="display:none;font-size:11px;color:#90A4AE;margin-top:8px;text-align:center;">Connect to a database to see class statistics.</div>
       </div>
 
+      <!-- Post-exam review. Hidden when the exam was perfect; populated by
+           showExamResults(), which now knows which items were missed. -->
+      <button id="exam-review-btn" style="display:none;width:100%;background:#37474F;border:none;border-radius:8px;padding:12px;font-size:15px;font-weight:700;color:#fff;cursor:pointer;margin-bottom:10px;"
+        onclick="showExamReview()">Review what you missed</button>
+
       <button style="width:100%;background:none;border:1.5px solid #CFD8DC;border-radius:8px;padding:12px;font-size:15px;font-weight:600;color:#546E7A;cursor:pointer;"
         onclick="showScreen('gint-screen')">Back to Trainers</button>
+    </div>
+  </div>
+
+<!-- ── Exam Simulator: review of the items answered wrongly ──
+     The exam deliberately gives no feedback while it runs. This screen is where
+     the teaching happens afterwards: the stem, the option the student chose, the
+     key, the explanation, and the figure behind its usual Visual button. -->
+  <div id="exam-review-screen" class="screen">
+    <div class="bga-card" style="max-width:760px;">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+        <button onclick="showScreen('exam-results-screen')"
+          style="background:none;border:none;color:#37474F;font-size:14px;font-weight:700;cursor:pointer;padding:0;">&#8249; Exam Results</button>
+      </div>
+      <h2 style="margin-bottom:4px;color:#0D1B3E;">What you missed</h2>
+      <p id="exam-review-sub" style="font-size:13px;color:#546E7A;margin-bottom:20px;"></p>
+      <div id="exam-review-list"></div>
+      <button style="width:100%;background:none;border:1.5px solid #CFD8DC;border-radius:8px;padding:12px;font-size:15px;font-weight:600;color:#546E7A;cursor:pointer;margin-top:18px;"
+        onclick="showScreen('exam-results-screen')">Back to Results</button>
     </div>
   </div>
 
@@ -3222,6 +3245,202 @@
       document.addEventListener('DOMContentLoaded', function () { updateModuleCount('sy'); });
     else updateModuleCount('sy');
   }
+})();
+</script>
+
+<script>
+/* ── Post-exam review ────────────────────────────────────────────────────────
+   The Exam Simulator gives no feedback while it runs, which is right: it is a
+   simulated exam. But until now nothing gave feedback afterwards either —
+   showExamResults() reported a percentage and a grade band and the session was
+   gone. Every wrong answer was a teaching moment the project already had an
+   explanation and, for roughly one item in four, a figure for; none of it was
+   ever shown. Worse, the MCQ exam branch recorded only score counters, so which
+   item had been missed, and what the student had picked, was not even kept.
+
+   This block keeps that record and renders it. It wraps the two answer handlers
+   rather than editing them, so it must be the last script on the page: the
+   MCQ and BGA fix blocks above replace window.selectAnswer and
+   window.selectBGAAnswer outright, and a wrapper installed before them would be
+   thrown away.
+
+   The figure is rendered by the page's own openVisual(), which reads
+   questions[current]. Rather than duplicate resolve() and picture() — and with
+   them the {ref:'QID'} cross-reference logic that lets one figure serve 27
+   items — this borrows those two globals for the length of the call and puts
+   them back. The exam is over by then, so nothing else is reading them. */
+(function () {
+  var examReview = [];
+  window.__examReview = examReview;          // exposed for the runtime check
+
+  function esc(t) {
+    return String(t == null ? '' : t).replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  /* 1. Clear the record when a new exam starts. */
+  var _start = window.startExamSimulator;
+  if (typeof _start === 'function') {
+    window.startExamSimulator = function () {
+      examReview.length = 0;
+      return _start.apply(this, arguments);
+    };
+  }
+
+  /* 2. Record each MCQ answer. The wrapper reads the state before the handler
+        runs, because the handler advances examQueuePtr. `answered` guards a
+        double click, exactly as the handler itself does. */
+  var _sel = window.selectAnswer;
+  if (typeof _sel === 'function') {
+    window.selectAnswer = function (idx) {
+      try {
+        if (typeof examMode !== 'undefined' && examMode &&
+            !(typeof answered !== 'undefined' && answered)) {
+          var q = (typeof questions !== 'undefined' && questions[current]) || null;
+          if (q) examReview.push({
+            kind: 'mcq', q: q, chosen: idx, correct: q.correct,
+            num: (examQueue[examQueuePtr] || {}).displayNum || ''
+          });
+        }
+      } catch (e) { /* never let bookkeeping break the exam */ }
+      return _sel.apply(this, arguments);
+    };
+  }
+
+  /* 3. Record each BGA step. The displayed options are shuffled, so the chosen
+        index has to be mapped back through bgaShuffledIdxOrder before it means
+        anything against the stored case. */
+  var _bga = window.selectBGAAnswer;
+  if (typeof _bga === 'function') {
+    window.selectBGAAnswer = function (idx) {
+      try {
+        if (typeof examMode !== 'undefined' && examMode &&
+            !(typeof bgaAnswered !== 'undefined' && bgaAnswered)) {
+          var ci = (typeof bgaCaseOrder !== 'undefined' && bgaCaseOrder[bgaCaseIdx] != null)
+                 ? bgaCaseOrder[bgaCaseIdx] : bgaCaseIdx;
+          var c = BGA_CASES[ci], st = c && c.steps[bgaStep];
+          if (st) examReview.push({
+            kind: 'bga', step: st, caseTitle: c.title, caseData: c,
+            chosen: bgaShuffledIdxOrder[idx], correct: st.correct,
+            num: (examQueue[examQueuePtr] || {}).displayNum || ''
+          });
+        }
+      } catch (e) { /* as above */ }
+      return _bga.apply(this, arguments);
+    };
+  }
+
+  /* 4. Offer the review on the results screen, and only when there is
+        something to review. */
+  var _res = window.showExamResults;
+  if (typeof _res === 'function') {
+    window.showExamResults = function () {
+      var r = _res.apply(this, arguments);
+      try {
+        var wrong = examReview.filter(function (e) { return e.chosen !== e.correct; });
+        var b = document.getElementById('exam-review-btn');
+        if (b) {
+          b.style.display = wrong.length ? '' : 'none';
+          b.textContent = 'Review what you missed (' + wrong.length + ')';
+        }
+      } catch (e) { }
+      return r;
+    };
+  }
+
+  /* 5. Open a figure for an arbitrary question, through the page's own
+        renderer. See the note at the top of this block. */
+  window.openVisualFor = function (i) {
+    var e = examReview[i];
+    if (!e || e.kind !== 'mcq' || !e.q.visual) return;
+    var oq = (typeof questions !== 'undefined') ? questions : null;
+    var oc = (typeof current !== 'undefined') ? current : null;
+    try {
+      questions = [e.q]; current = 0;
+      window.openVisual();
+    } finally {
+      if (oq !== null) questions = oq;
+      if (oc !== null) current = oc;
+    }
+  };
+
+  /* 6. Build the list. One card per missed item: the stem, every option with
+        the student's pick and the key marked, the explanation, and the Visual
+        button where a figure exists. Scrollable top to bottom. */
+  window.showExamReview = function () {
+    var list = document.getElementById('exam-review-list');
+    var sub = document.getElementById('exam-review-sub');
+    if (!list) return;
+    list.innerHTML = '';
+    var any = 0;
+
+    examReview.forEach(function (e, i) {
+      if (e.chosen === e.correct) return;
+      any++;
+      var stem = e.kind === 'mcq' ? e.q.q : e.step.q;
+      var opts = e.kind === 'mcq' ? e.q.opts : e.step.opts;
+      var exp = e.kind === 'mcq' ? e.q.exp : e.step.exp;
+      var tag = e.kind === 'mcq' ? '' : esc(e.caseTitle) + ' &middot; ' + esc(e.step.label || '');
+
+      var h = '<div style="border:1px solid #E1E0D9;border-left:4px solid #C62828;' +
+              'border-radius:10px;padding:16px 18px;margin-bottom:14px;background:#fff;text-align:left;">';
+      h += '<div style="font-size:11px;font-weight:700;color:#90A4AE;margin-bottom:6px;">' +
+           'QUESTION ' + esc(e.num || any) + (tag ? ' &middot; ' + tag : '') + '</div>';
+      /* A BGA step is unreadable without its case: the step asks "what is the
+         primary disturbance?" and the numbers that answer it live on the case,
+         not the step. The MCQ stem carries its own data block already. */
+      if (e.kind === 'bga' && e.caseData) {
+        if (e.caseData.vignette)
+          h += '<div style="font-size:13px;color:#2B3443;line-height:1.55;margin-bottom:10px;">' +
+               esc(e.caseData.vignette) + '</div>';
+        if (e.caseData.labs && e.caseData.labs.length) {
+          h += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">';
+          e.caseData.labs.forEach(function (l) {
+            h += '<span style="font-size:12px;border:1px solid ' +
+                 (l.abnormal ? '#C62828' : '#E1E0D9') + ';background:' +
+                 (l.abnormal ? '#FFEBEE' : '#FAFAF8') + ';border-radius:5px;padding:3px 8px;">' +
+                 '<b>' + esc(l.param) + '</b> ' + esc(l.value) + '</span>';
+          });
+          h += '</div>';
+        }
+      }
+
+      h += '<div style="font-size:14px;color:#0D1B3E;line-height:1.55;margin-bottom:12px;' +
+           'white-space:pre-line;font-weight:600;">' + esc(stem) + '</div>';
+
+      opts.forEach(function (o, k) {
+        var mine = k === e.chosen, key = k === e.correct;
+        var bg = key ? '#E8F5E9' : mine ? '#FFEBEE' : '#FAFAF8';
+        var bd = key ? '#2E7D32' : mine ? '#C62828' : '#E1E0D9';
+        var mark = key ? '&#10003;' : mine ? '&#10007;' : '&nbsp;';
+        h += '<div style="display:flex;gap:10px;align-items:flex-start;background:' + bg +
+             ';border:1px solid ' + bd + ';border-radius:7px;padding:9px 12px;margin-bottom:6px;' +
+             'font-size:13px;color:#0D1B3E;">' +
+             '<span style="font-weight:800;color:' + bd + ';min-width:14px;">' + mark + '</span>' +
+             '<span>' + esc(o) + '</span></div>';
+      });
+
+      h += '<div style="font-size:11px;font-weight:700;color:#90A4AE;margin:10px 0 4px;">' +
+           '&#10007; your answer &nbsp;&nbsp; &#10003; correct answer</div>';
+      h += '<div style="background:#F5F7FA;border-radius:8px;padding:12px 14px;margin-top:10px;' +
+           'font-size:13px;line-height:1.6;color:#2B3443;"><strong>Explanation:</strong> ' + exp + '</div>';
+
+      if (e.kind === 'mcq' && e.q.visual)
+        h += '<button class="visual-btn" type="button" style="margin-top:10px;" ' +
+             'onclick="openVisualFor(' + i + ')">Visual</button>';
+
+      h += '</div>';
+      list.insertAdjacentHTML('beforeend', h);
+    });
+
+    if (sub) sub.textContent = any === 1
+      ? '1 question answered wrongly. Scroll through it, and open the figure where one exists.'
+      : any + ' questions answered wrongly. Scroll through them, and open the figure where one exists.';
+    if (!any) list.innerHTML = '<div style="text-align:center;color:#546E7A;padding:30px;">' +
+      'Nothing to review &mdash; every item was correct.</div>';
+    showScreen('exam-review-screen');
+    window.scrollTo(0, 0);
+  };
 })();
 </script>
 
